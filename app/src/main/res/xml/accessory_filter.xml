@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the adapter's firmware says it is in its AOA strings (firmware/0020-*.patch). -->
+<resources>
+    <usb-accessory manufacturer="PSP2DC" model="DC2Droid" />
+</resources>
