@@ -1,0 +1,241 @@
+From 6681d3c0da85de83a496305f0047675c937aa182 Mon Sep 17 00:00:00 2001
+From: DC2Droid <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 14:44:41 +0000
+Subject: [PATCH] PSP2DC: an Android handheld as the controller, through
+ Android Open Accessory (DC2Droid)
+
+Any device no driver took is asked AOA's GET_PROTOCOL; one that answers is
+given the DC2Droid strings and started, and comes back as 18d1:2d00/2d01. Its
+interface 0 is taken as a PSP's: the same sync and protocol, answered by the
+DC2Droid app. An accessory quiet for two seconds is synchronised again, since
+its app can be closed and reopened with the cable in.
+---
+ src/usb/usbh/psp2dc/psp2dc_host.c | 131 +++++++++++++++++++++++++++++-
+ src/usb/usbh/psp2dc/psp2dc_host.h |   3 +
+ src/usb/usbh/usbh.c               |   6 ++
+ 3 files changed, 138 insertions(+), 2 deletions(-)
+
+diff --git a/src/usb/usbh/psp2dc/psp2dc_host.c b/src/usb/usbh/psp2dc/psp2dc_host.c
+index c7362955..50869a76 100644
+--- a/src/usb/usbh/psp2dc/psp2dc_host.c
++++ b/src/usb/usbh/psp2dc/psp2dc_host.c
+@@ -25,6 +25,15 @@
+ // or changed this one, while it was away.
+ //
+ // One PSP at a time: one set of buffers, whatever CFG_TUH_DEVICE_MAX is.
++//
++// An Android handheld (DC2Droid) takes the PSP's place through Android Open
++// Accessory: any device no driver took is asked, by AOA's vendor requests,
++// whether it speaks AOA; one that does is given our strings and told to start,
++// leaves the bus and comes back as 18d1:2d00 (or 2d01 with ADB), a vendor
++// interface with a bulk IN and a bulk OUT. From there it is a PSP: the same
++// sync, the same protocol, answered by the DC2Droid app. Unlike the PSP's
++// driver, the app can be closed and opened again while the cable stays in, so
++// an accessory that goes quiet is synchronised afresh (PSP2DC_AOA_RESYNC_MS).
+ #include "psp2dc_host.h"
+ 
+ #if CFG_TUH_ENABLED
+@@ -54,7 +63,30 @@ enum {
+     PSP2DC_SYNC_RETRY_MS = 1000,
+     PSP2DC_STATUS_MS     = 1000,
+     PSP2DC_SILENCE_MS    = 300,
++    PSP2DC_AOA_RESYNC_MS = 2000,
++};
++
++// Android Open Accessory (source.android.com/docs/core/interaction/accessories/aoa)
++#define AOA_VID              0x18D1u
++#define AOA_PID_ACCESSORY    0x2D00u
++#define AOA_PID_ACCESSORY_ADB 0x2D01u
++#define AOA_GET_PROTOCOL     51
++#define AOA_SEND_STRING      52
++#define AOA_START            53
++// The app's accessory filter (DC2Droid app/src/main/res/xml/accessory_filter.xml)
++// matches the first two.
++static const char *const aoa_strings[] = {
++    "PSP2DC",                                        // manufacturer
++    "DC2Droid",                                      // model
++    "PSP2DC adapter: a Dreamcast controller port",   // description
++    "1",                                             // version
++    "https://github.com/TheAfroman1/DC2Droid",       // URI, offered when the app is missing
++    "PSP2DC0001",                                    // serial
+ };
++static bool is_aoa(uint16_t vid, uint16_t pid)
++{
++    return vid == AOA_VID && (pid == AOA_PID_ACCESSORY || pid == AOA_PID_ACCESSORY_ADB);
++}
+ 
+ typedef enum { ST_CLOSED = 0, ST_OPENED, ST_SYNC, ST_RUNNING } psp2dc_state_t;
+ 
+@@ -72,6 +104,7 @@ typedef struct {
+     bool comp;              // this PSP knows the companion's messages (protocol 7)
+     bool comp_sent;         // the transfer in flight carries companion bytes
+     bool comp_reset;        // a session began: the PSP is told before its first bytes
++    bool aoa;               // an Android accessory (DC2Droid), not a PSP
+     uint32_t sync_ms, status_ms, input_ms;
+     uint32_t inputs, bad;   // counters, for the log
+     uint16_t stream_len;
+@@ -413,6 +446,19 @@ void psp2dc_host_task(void)
+ #endif
+         d->silent = true;
+     }
++    // An accessory quiet this long: its app was closed, or opened again and is
++    // waiting for a sync. What is in flight will not complete; start over.
++    if (d->aoa && d->state == ST_RUNNING && now - d->input_ms > PSP2DC_AOA_RESYNC_MS) {
++        if (d->busy) {
++            tuh_edpt_abort_xfer(d->addr, d->ep_in);
++            tuh_edpt_abort_xfer(d->addr, d->ep_out);
++            d->busy = false;
++        }
++        d->state = ST_SYNC;
++        d->sync_sent = false;
++        d->stream_len = 0;
++        printf("[psp2dc] accessory %u: quiet, synchronising again\n", d->addr);
++    }
+     if (d->busy) return;
+ 
+     if (d->state == ST_SYNC) {
+@@ -473,7 +519,10 @@ static bool psp2dc_open(uint8_t rhport, uint8_t addr, const tusb_desc_interface_
+     uint16_t vid, pid;
+     psp2dc_dev_t *d = &the_dev;
+     if (!tuh_vid_pid_get(addr, &vid, &pid)) return false;
+-    if (vid != PSP2DC_USB_VID || pid != PSP2DC_USB_PID) return false;
++    bool aoa = is_aoa(vid, pid);
++    if (!aoa && (vid != PSP2DC_USB_VID || pid != PSP2DC_USB_PID)) return false;
++    // an accessory's interface 0 is the accessory's; 2d01's interface 1 is ADB
++    if (aoa && itf->bInterfaceNumber != 0) return false;
+     // A PSP found while one is still held: the held one is gone, whatever its
+     // state says. There is one port and no hub, and the host does not always
+     // call close for a device that left in the middle of its enumeration (the
+@@ -503,7 +552,8 @@ static bool psp2dc_open(uint8_t rhport, uint8_t addr, const tusb_desc_interface_
+     d->ep_in = ep_in;
+     d->ep_out = ep_out;
+     d->state = ST_OPENED;
+-    printf("[psp2dc] PSP %u: found (in %02x, out %02x)\n", addr, ep_in, ep_out);
++    d->aoa = aoa;
++    printf("[psp2dc] %s %u: found (in %02x, out %02x)\n", aoa ? "accessory" : "PSP", addr, ep_in, ep_out);
+     return true;
+ }
+ 
+@@ -536,6 +586,83 @@ static bool psp2dc_xfer(uint8_t addr, uint8_t ep, xfer_result_t result, uint32_t
+     return true;
+ }
+ 
++// ---- Android Open Accessory: switching a handheld into accessory mode ----
++
++static struct {
++    uint8_t addr;
++    uint8_t step;        // 0: GET_PROTOCOL, 1..6: the strings, 7: START
++    tusb_control_request_t req;
++    CFG_TUSB_MEM_ALIGN uint8_t buf[64];
++} aoa_sw;
++
++static void aoa_next(tuh_xfer_t *xfer);
++
++static bool aoa_request(uint8_t addr, uint8_t dir, uint8_t request, uint16_t index, uint16_t len)
++{
++    aoa_sw.req = (tusb_control_request_t){
++        .bmRequestType_bit = { .recipient = TUSB_REQ_RCPT_DEVICE, .type = TUSB_REQ_TYPE_VENDOR, .direction = dir },
++        .bRequest = request,
++        .wValue = 0,
++        .wIndex = tu_htole16(index),
++        .wLength = tu_htole16(len),
++    };
++    tuh_xfer_t xfer = {
++        .daddr = addr, .ep_addr = 0, .setup = &aoa_sw.req,
++        .buffer = len ? aoa_sw.buf : NULL,   // (its length is the request's wLength)
++        .complete_cb = aoa_next, .user_data = 0,
++    };
++    return tuh_control_xfer(&xfer);
++}
++
++static void aoa_next(tuh_xfer_t *xfer)
++{
++    uint8_t addr = aoa_sw.addr;
++    if (xfer->result != XFER_RESULT_SUCCESS) {
++        // a device that is not Android stalls GET_PROTOCOL: left alone
++        if (aoa_sw.step) printf("[psp2dc] accessory %u: AOA step %u failed\n", addr, aoa_sw.step);
++        aoa_sw.addr = 0;
++        return;
++    }
++    if (aoa_sw.step == 0) {
++        uint16_t version = xfer->actual_len >= 2 ? (uint16_t)(aoa_sw.buf[0] | (aoa_sw.buf[1] << 8)) : 0;
++        if (version < 1) { aoa_sw.addr = 0; return; }
++        printf("[psp2dc] device %u speaks AOA %u: switching it to accessory mode\n", addr, version);
++    }
++    aoa_sw.step++;
++    bool ok;
++    if (aoa_sw.step <= TU_ARRAY_SIZE(aoa_strings)) {
++        uint8_t i = aoa_sw.step - 1;
++        size_t n = strlen(aoa_strings[i]) + 1;   // with its NUL
++        if (n > sizeof(aoa_sw.buf)) n = sizeof(aoa_sw.buf);
++        memcpy(aoa_sw.buf, aoa_strings[i], n);
++        aoa_sw.buf[n - 1] = 0;
++        ok = aoa_request(addr, TUSB_DIR_OUT, AOA_SEND_STRING, i, (uint16_t)n);
++    } else if (aoa_sw.step == TU_ARRAY_SIZE(aoa_strings) + 1) {
++        ok = aoa_request(addr, TUSB_DIR_OUT, AOA_START, 0, 0);
++    } else {
++        aoa_sw.addr = 0;   // started: it leaves the bus and comes back as an accessory
++        return;
++    }
++    if (!ok) aoa_sw.addr = 0;
++}
++
++// Every device once enumerated (usbh.c's tuh_mount_cb). A PSP or an accessory
++// is ours already; anything else might be an Android handheld.
++void psp2dc_mounted(uint8_t addr)
++{
++    uint16_t vid, pid;
++    if (dev(addr) || aoa_sw.addr || !tuh_vid_pid_get(addr, &vid, &pid)) return;
++    if (is_aoa(vid, pid) || (vid == PSP2DC_USB_VID && pid == PSP2DC_USB_PID)) return;
++    aoa_sw.addr = addr;
++    aoa_sw.step = 0;
++    if (!aoa_request(addr, TUSB_DIR_IN, AOA_GET_PROTOCOL, 0, 2)) aoa_sw.addr = 0;
++}
++
++void psp2dc_unmounted(uint8_t addr)
++{
++    if (aoa_sw.addr == addr) aoa_sw.addr = 0;
++}
++
+ const usbh_class_driver_t usbh_psp2dc_driver = {
+     .name = "PSP2DC", .init = psp2dc_init, .deinit = psp2dc_deinit,
+     .open = psp2dc_open, .set_config = psp2dc_set_config,
+diff --git a/src/usb/usbh/psp2dc/psp2dc_host.h b/src/usb/usbh/psp2dc/psp2dc_host.h
+index ad82d0b2..5c77e0b4 100644
+--- a/src/usb/usbh/psp2dc/psp2dc_host.h
++++ b/src/usb/usbh/psp2dc/psp2dc_host.h
+@@ -10,5 +10,8 @@
+ #include "host/usbh_pvt.h"
+ extern const usbh_class_driver_t usbh_psp2dc_driver;
+ void psp2dc_host_task(void);
++// Android Open Accessory: a device no driver took is asked to become one (DC2Droid)
++void psp2dc_mounted(uint8_t addr);
++void psp2dc_unmounted(uint8_t addr);
+ #endif
+ #endif
+diff --git a/src/usb/usbh/usbh.c b/src/usb/usbh/usbh.c
+index ca70f254..0ff4d26d 100644
+--- a/src/usb/usbh/usbh.c
++++ b/src/usb/usbh/usbh.c
+@@ -247,12 +247,18 @@ void tuh_mount_cb(uint8_t dev_addr)
+ {
+     printf("A device with address %d is mounted\r\n", dev_addr);
+     usb_host_device_count++;
++#if CFG_TUH_ENABLED && defined(CONFIG_PSP2DC)
++    psp2dc_mounted(dev_addr);   // an Android handheld: asked to become an accessory
++#endif
+ }
+ 
+ void tuh_umount_cb(uint8_t dev_addr)
+ {
+     printf("A device with address %d is unmounted\r\n", dev_addr);
+     if (usb_host_device_count > 0) usb_host_device_count--;
++#if CFG_TUH_ENABLED && defined(CONFIG_PSP2DC)
++    psp2dc_unmounted(dev_addr);
++#endif
+ 
+ #if CFG_TUH_ENABLED
+     // TinyUSB invokes this before class close. Preserve player mappings
+-- 
+2.43.0
+
